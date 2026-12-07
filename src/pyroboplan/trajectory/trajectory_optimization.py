@@ -182,18 +182,8 @@ class CubicTrajectoryOptimization:
 
         This directly relates to equation 4.13 in https://epubs.siam.org/doi/10.1137/16M1062569.
 
-        Note that equation 4.13 as originally printed in that paper contains an error,
-        where the segment duration h_k is grouped with the time tau as powers of (tau / h_k).
-        The author's correction, appended to the paper, gives the form implemented here::
-
-            x(tau) = x_k + f_k * tau
-                     + (1 / (2 * h_k)) * (-3 * f_k + 4 * f_{k+1/2} - f_{k+1}) * tau^2
-                     + (1 / (3 * h_k^2)) * (2 * f_k - 4 * f_{k+1/2} + 2 * f_{k+1}) * tau^3
-
-        where tau = step * h_k, f_k and f_{k+1} are the waypoint velocities,
-        and f_{k+1/2} is the collocation velocity.
-        This is also equivalent to equation 17 in "Collocation Methods for Second Order Systems"
-        by Moreno-Martin, Ros, and Celaya (RSS 2022).
+        This follows the author's correction to equation 4.13, appended to that paper.
+        See also equation 17 in "Collocation Methods for Second Order Systems" (RSS 2022).
 
         Parameters
         ----------
