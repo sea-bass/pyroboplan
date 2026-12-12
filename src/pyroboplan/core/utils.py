@@ -517,6 +517,8 @@ def calculate_collision_vector_and_jacobians(
     distance = dr.min_distance
 
     # Calculate the Jacobians at the parent frames of both collision points.
+    # The linear velocity of a point offset by r from the frame origin is v + w x r = v - r x w,
+    # so the frame Jacobian is shifted to the collision point using an offset of -r.
     parent_frame1 = collision_model.geometryObjects[cp.first].parentFrame
     if parent_frame1 >= model.nframes:
         parent_frame1 = 0
@@ -524,7 +526,7 @@ def calculate_collision_vector_and_jacobians(
         model, data, q, parent_frame1, pinocchio.ReferenceFrame.LOCAL_WORLD_ALIGNED
     )
     r1 = coll_points[0] - data.oMf[parent_frame1].translation
-    Jcoll1 = pinocchio.SE3(np.eye(3), r1).toActionMatrix()[:3, :] @ Jframe1
+    Jcoll1 = pinocchio.SE3(np.eye(3), -r1).toActionMatrix()[:3, :] @ Jframe1
 
     parent_frame2 = collision_model.geometryObjects[cp.second].parentFrame
     if parent_frame2 >= model.nframes:
@@ -533,6 +535,6 @@ def calculate_collision_vector_and_jacobians(
         model, data, q, parent_frame2, pinocchio.ReferenceFrame.LOCAL_WORLD_ALIGNED
     )
     r2 = coll_points[1] - data.oMf[parent_frame2].translation
-    Jcoll2 = pinocchio.SE3(np.eye(3), r2).toActionMatrix()[:3, :] @ Jframe2
+    Jcoll2 = pinocchio.SE3(np.eye(3), -r2).toActionMatrix()[:3, :] @ Jframe2
 
     return distance_vec * distance, Jcoll1, Jcoll2
