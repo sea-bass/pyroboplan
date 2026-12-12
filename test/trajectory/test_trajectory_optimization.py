@@ -1,7 +1,14 @@
 import numpy as np
+import pinocchio
 import pytest
+from pydrake.autodiffutils import ExtractGradient, ExtractValue, InitializeAutoDiff
 
-from pyroboplan.models.panda import load_models, add_self_collisions
+from pyroboplan.core.utils import get_collision_pair_indices_from_bodies
+from pyroboplan.models.panda import (
+    load_models,
+    add_self_collisions,
+    add_object_collisions,
+)
 from pyroboplan.trajectory.trajectory_optimization import (
     CubicTrajectoryOptimization,
     CubicTrajectoryOptimizationOptions,
@@ -238,3 +245,58 @@ def test_traj_opt_collision_avoidance():
     traj = planner.plan([q_path[0], q_path[-1]], init_path=q_path)
 
     assert traj is not None
+
+
+def test_traj_opt_collision_constraint_gradient():
+    model, collision_model, visual_model = load_models(use_sphere_collisions=True)
+    add_self_collisions(model, collision_model)
+    add_object_collisions(model, collision_model, visual_model)
+    collision_pairs = get_collision_pair_indices_from_bodies(
+        model,
+        collision_model,
+        ["obstacle_box_1", "obstacle_box_2", "obstacle_sphere_1", "panda_hand"],
+    )
+    planner = CubicTrajectoryOptimization(model, collision_model)
+    num_dofs = model.nq
+    steps = [0.0, 0.3, 0.6, 1.0]
+
+    def constraint(vars):
+        return planner._collision_constraint(
+            vars,
+            num_dofs=num_dofs,
+            steps=steps,
+            collision_pairs=collision_pairs,
+            min_allowable_dist=0.001,
+            influence_dist=0.3,
+        )
+
+    num_active_rows = 0
+    for _ in range(3):
+        # Segment variables are [x[k], x_d[k], x_d[k+1], xc_d[k], h[k]].
+        vars = np.concatenate(
+            [
+                pinocchio.randomConfiguration(model),
+                0.3 * np.random.randn(3 * num_dofs),
+                [np.random.uniform(0.5, 2.0)],
+            ]
+        )
+        result = constraint(InitializeAutoDiff(vars))
+        values = ExtractValue(result).flatten()
+        gradient = ExtractGradient(result)
+        num_active_rows += np.sum(values > 0.0)
+
+        # Evaluating with floats should give the same values.
+        assert np.allclose(constraint(vars), values)
+
+        # Compare against central finite differences.
+        eps = 1e-6
+        fd_gradient = np.array(
+            [
+                (constraint(vars + dv) - constraint(vars - dv)) / (2.0 * eps)
+                for dv in eps * np.eye(len(vars))
+            ]
+        ).T
+        assert np.allclose(gradient, fd_gradient, rtol=1e-4, atol=1e-6)
+
+    # Make sure the test actually exercised some active constraints.
+    assert num_active_rows > 0

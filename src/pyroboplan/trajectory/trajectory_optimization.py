@@ -2,6 +2,7 @@
 
 from functools import partial
 import numpy as np
+import time
 import warnings
 
 import pinocchio
@@ -42,6 +43,8 @@ class CubicTrajectoryOptimizationOptions:
         min_collision_dist=0.0,
         collision_influence_dist=0.1,
         collision_avoidance_cost_weight=0.0,
+        max_collision_refinements=10,
+        collision_check_resolution=0.005,
     ):
         """
         Initializes a set of options for cubic polynomial trajectory optimization.
@@ -51,7 +54,7 @@ class CubicTrajectoryOptimizationOptions:
             num_waypoints : int
                 The number of waypoints in the trajectory. Must be greater than or equal to 2.
             samples_per_segment : int
-                The number of samples to take along each trajectory segment for setting kinematic constraints.
+                The number of samples to take along each trajectory segment for setting kinematic and collision constraints.
             min_segment_time : float
                 The minimum duration of a trajectory segment, in seconds.
             max_segment_time : float
@@ -87,6 +90,14 @@ class CubicTrajectoryOptimizationOptions:
             collision_avoidance_cost_weight : float
                 Weight for a cost function that penalizes the minimum distance from collision.
                 If this is set to zero, the cost function is not added to the mathematical program.
+            max_collision_refinements : int
+                Collision constraints are only enforced at samples, so after solving, the trajectory is checked densely.
+                If it comes closer than `min_collision_dist` to a collision anywhere, constraint samples are added at
+                those locations, the sample density of the affected segments is doubled, and the problem is re-solved
+                starting from the previous solution.
+                This is the maximum number of such re-solves before giving up.
+            collision_check_resolution : float
+                The maximum joint motion, in radians (or meters for prismatic joints), between dense collision checks.
         """
         if num_waypoints < 2:
             raise ValueError(
@@ -113,6 +124,8 @@ class CubicTrajectoryOptimizationOptions:
         self.min_collision_dist = min_collision_dist
         self.collision_influence_dist = collision_influence_dist
         self.collision_avoidance_cost_weight = collision_avoidance_cost_weight
+        self.max_collision_refinements = max_collision_refinements
+        self.collision_check_resolution = collision_check_resolution
 
 
 class CubicTrajectoryOptimization:
@@ -197,8 +210,8 @@ class CubicTrajectoryOptimization:
                 The time segment durations.
             k : int
                 The trajectory segment index.
-            n : int
-                The degree of freedom index.
+            n : int | slice
+                The degree of freedom index, or a slice to evaluate several at once.
             step : float
                 The normalized distance, between 0 and 1, along that segment.
 
@@ -339,15 +352,14 @@ class CubicTrajectoryOptimization:
     def _collision_constraint(
         self,
         vars,
-        num_waypoints,
         num_dofs,
-        samples_per_segment,
+        steps,
         collision_pairs,
         min_allowable_dist,
         influence_dist,
     ):
         """
-        Helper function to evaluate collision constraint and its gradients.
+        Helper function to evaluate the collision constraint along one trajectory segment, and its gradients.
 
         These calculations are based off the following resources:
           * https://typeset.io/pdf/a-collision-free-mpc-for-whole-body-dynamic-locomotion-and-1l6itpfk.pdf
@@ -355,15 +367,13 @@ class CubicTrajectoryOptimization:
 
         Parameters
         ----------
-            vars : pydrake.autodiffutils.AutoDiffXd
-                A flattened list of joint positions, joint velocities, collocation positions,
-                and waypoint times. Needs to be in one variable to add this function as a constraint.
-            num_waypoints : int
-                The number of waypoints.
+            vars : array-like of pydrake.autodiffutils.AutoDiffXd or float
+                The decision variables of trajectory segment k, flattened as
+                [x[k], x_d[k], x_d[k+1], xc_d[k], h[k]].
             num_dofs : int
                 The number of degrees of freedom.
-            samples_per_segment : int
-                The number of samples per waypoint at which to evaluate collisions.
+            steps : array-like
+                The normalized distances, between 0 and 1, along the segment at which to evaluate collisions.
             collision_pairs : list[int]
                 A list containing the indices of collision model pairs to check.
             min_allowable_dist : float
@@ -375,106 +385,145 @@ class CubicTrajectoryOptimization:
 
         Return
         ------
-            pydrake.autodiffutils.AutoDiffXd
-                The constraint value representing the minimum collision distance for every collision object and waypoint,
-                as well as its corresponding gradient.
+            array-like of pydrake.autodiffutils.AutoDiffXd or float
+                The smoothed constraint value for every sample and collision pair, which is at most 1.0
+                when the constraint is satisfied, with its gradient if the input was an AutoDiffXd array.
         """
-        all_vars = ExtractValue(vars)
-        all_gradients = ExtractGradient(vars)
-        x_all = all_vars[: num_waypoints * num_dofs].reshape((num_waypoints, num_dofs))
-        x_d_all = all_vars[
-            num_waypoints * num_dofs : 2 * num_waypoints * num_dofs
-        ].reshape((num_waypoints, num_dofs))
-        xc_d_all = all_vars[
-            2
-            * num_waypoints
-            * num_dofs : (2 * num_waypoints + num_waypoints - 1)
-            * num_dofs
-        ].reshape((num_waypoints - 1, num_dofs))
-        h_all = all_vars[-(num_waypoints - 1) :]
+        # Drake may evaluate this constraint with plain floats (e.g., to check infeasibility),
+        # in which case only the values should be returned.
+        is_autodiff = vars.dtype == object
+        if is_autodiff:
+            values = ExtractValue(vars).flatten()
+        else:
+            values = np.asarray(vars, dtype=float).flatten()
+        D = num_dofs
+        x_k = values[:D]
+        x_d_k = values[D : 2 * D]
+        x_d_k1 = values[2 * D : 3 * D]
+        xc_d_k = values[3 * D : 4 * D]
+        h_k = values[4 * D]
 
-        num_collision_pairs = len(collision_pairs)
-        total_num_points = (num_waypoints - 1) * samples_per_segment
+        num_pairs = len(collision_pairs)
+        constraint = np.zeros(len(steps) * num_pairs)
+        gradient = np.zeros((len(steps) * num_pairs, 4 * D + 1))
+        # Minimum distances are smoothed using a squared hinge loss to have better gradients.
+        # The hinge is 1.0 at the minimum allowable distance and 0.0 at the influence distance.
+        scale = 1.0 / (min_allowable_dist - influence_dist)
 
-        min_distance_smoothed_squared = np.zeros(total_num_points * num_collision_pairs)
+        for step_idx, step in enumerate(steps):
+            # The position along the segment (see `_eval_position`) can be written as
+            #   q(s) = x[k] + h[k] * (b0(s) * x_d[k] + bc(s) * xc_d[k] + b1(s) * x_d[k+1])
+            b0 = step - 1.5 * step**2 + (2.0 / 3.0) * step**3
+            bc = 2.0 * step**2 - (4.0 / 3.0) * step**3
+            b1 = -0.5 * step**2 + (2.0 / 3.0) * step**3
+            q = x_k + h_k * (b0 * x_d_k + bc * xc_d_k + b1 * x_d_k1)
+            dq_dh = (q - x_k) / h_k
 
-        gradient = np.zeros(
-            (total_num_points * num_collision_pairs, all_gradients.shape[0])
-        )
-        point_idx = 0
-        for k in range(num_waypoints - 1):
-            for step in np.linspace(0.0, 1.0, samples_per_segment):
-                q = np.array(
-                    [
-                        self._eval_position(x_all, x_d_all, xc_d_all, h_all, k, n, step)
-                        for n in range(num_dofs)
-                    ]
+            pinocchio.framesForwardKinematics(self.model, self.data, q)
+            pinocchio.computeDistances(
+                self.model, self.data, self.collision_model, self.collision_data, q
+            )
+
+            for pair_idx, pair in enumerate(collision_pairs):
+                row = step_idx * num_pairs + pair_idx
+                dist = self.collision_data.distanceResults[pair].min_distance
+                hinge = max(0.0, 1.0 + (dist - min_allowable_dist) * scale)
+                constraint[row] = hinge**2
+                if hinge == 0.0 or not is_autodiff:
+                    continue
+
+                # The derivative of the signed distance w.r.t. q is the unit normal (from object 1
+                # to object 2) projected onto the relative Jacobian of the two nearest points.
+                _, Jcoll1, Jcoll2 = calculate_collision_vector_and_jacobians(
+                    self.model,
+                    self.collision_model,
+                    self.data,
+                    self.collision_data,
+                    pair,
+                    q,
                 )
+                normal = self.collision_data.distanceResults[pair].normal
+                grad_q = 2.0 * hinge * scale * (normal @ (Jcoll2 - Jcoll1))
 
-                # Compute collision and distance checks
-                pinocchio.framesForwardKinematics(self.model, self.data, q)
+                # Chain rule through the cubic segment:
+                # dq/dx[k] = I, dq/dx_d[k] = h*b0*I, dq/dx_d[k+1] = h*b1*I,
+                # dq/dxc_d[k] = h*bc*I, and dq/dh[k] = (q - x[k]) / h[k].
+                gradient[row, :D] = grad_q
+                gradient[row, D : 2 * D] = h_k * b0 * grad_q
+                gradient[row, 2 * D : 3 * D] = h_k * b1 * grad_q
+                gradient[row, 3 * D : 4 * D] = h_k * bc * grad_q
+                gradient[row, 4 * D] = grad_q @ dq_dh
+
+        if not is_autodiff:
+            return constraint
+        return InitializeAutoDiff(constraint, gradient @ ExtractGradient(vars))
+
+    def _find_collision_violations(self, x, x_d, xc_d, h, collision_pairs):
+        """
+        Helper function to densely check a solved trajectory for violations of the minimum collision distance.
+
+        Since collision constraints are only enforced at discrete samples, the trajectory can still
+        come too close to obstacles between them. This finds where that happens.
+
+        Parameters
+        ----------
+            x : array-like
+                The solved waypoint positions.
+            x_d : array-like
+                The solved waypoint velocities.
+            xc_d : array-like
+                The solved collocation velocities.
+            h : array-like
+                The solved time segment durations.
+            collision_pairs : list[int]
+                A list containing the indices of collision model pairs to check.
+
+        Return
+        ------
+            dict[int, list[float]]
+                For each segment index with violations, the normalized distances along that segment
+                at the local minima of the violating collision distance. Empty if there are no violations.
+        """
+        # The solver only satisfies the constraints to within a tolerance. Since the collision constraint
+        # is normalized by the width of the influence band, allow a small fraction of that width so that
+        # samples sitting right at the minimum distance are not flagged as violations.
+        min_dist = self.options.min_collision_dist
+        influence_width = self.options.collision_influence_dist - min_dist
+        threshold = min_dist - 1e-3 * influence_width
+        resolution = self.options.collision_check_resolution
+        violations = {}
+
+        for k in range(len(h)):
+            # Choose the check density so no joint moves more than the resolution between checks.
+            coarse = np.array(
+                [
+                    self._eval_position(x, x_d, xc_d, h, k, slice(None), step)
+                    for step in np.linspace(0.0, 1.0, 51)
+                ]
+            )
+            motion = np.sum(np.max(np.abs(np.diff(coarse, axis=0)), axis=1))
+            num_checks = int(np.clip(np.ceil(motion / resolution) + 1, 2, 2000))
+            steps = np.linspace(0.0, 1.0, num_checks)
+
+            dists = np.zeros(num_checks)
+            for idx, step in enumerate(steps):
+                q = self._eval_position(x, x_d, xc_d, h, k, slice(None), step)
                 pinocchio.computeDistances(
                     self.model, self.data, self.collision_model, self.collision_data, q
                 )
+                dists[idx] = min(
+                    self.collision_data.distanceResults[pair].min_distance
+                    for pair in collision_pairs
+                )
 
-                # Get the minimum distance in the allowable range
-                for link_idx, pair in enumerate(collision_pairs):
-                    dist = self.collision_data.distanceResults[pair].min_distance
+            # Add a sample at each local minimum of the distance that violates the threshold.
+            padded = np.concatenate([[np.inf], dists, [np.inf]])
+            is_local_min = (padded[1:-1] <= padded[:-2]) & (padded[1:-1] <= padded[2:])
+            new_steps = steps[is_local_min & (dists < threshold)]
+            if len(new_steps) > 0:
+                violations[k] = list(new_steps)
 
-                    # Find the collision Jacobian for the closest point pair, and calculate gradients.
-                    if dist <= influence_dist:
-                        distance_vec, Jcoll1, Jcoll2 = (
-                            calculate_collision_vector_and_jacobians(
-                                self.model,
-                                self.collision_model,
-                                self.data,
-                                self.collision_data,
-                                pair,
-                                q,
-                            )
-                        )
-                        grad = distance_vec.T @ (Jcoll2 - Jcoll1)
-                    else:
-                        grad = np.zeros(num_dofs)
-
-                    # Minimum distances are smoothed using a squared hinge loss to have better gradients.
-                    min_distance_smoothed = np.clip(
-                        1.0
-                        + (dist - min_allowable_dist)
-                        / (min_allowable_dist - influence_dist),
-                        0.0,
-                        np.inf,
-                    )
-                    grad_idx = point_idx * num_collision_pairs + link_idx
-                    min_distance_smoothed_squared[grad_idx] = min_distance_smoothed**2
-                    grad = (
-                        2.0
-                        * grad
-                        * min_distance_smoothed
-                        / (min_allowable_dist - influence_dist)
-                    )
-
-                    # Assign the gradients for x, x_d, xc_d, and h at this index.
-                    start = k * num_dofs
-                    end = start + num_dofs
-                    gradient[grad_idx, start:end] += grad
-
-                    start = (num_waypoints * num_dofs) + k * num_dofs
-                    end = start + num_dofs
-                    gradient[grad_idx, start:end] += grad
-
-                    start = (num_waypoints * 2 * num_dofs) + k * num_dofs
-                    end = start + num_dofs
-                    gradient[grad_idx, start:end] += grad
-
-                    h_idx = ((num_waypoints * 2 + num_waypoints - 1) * num_dofs) + k
-                    gradient[grad_idx, h_idx] += np.sum(grad)
-
-                point_idx += 1
-
-        return InitializeAutoDiff(
-            min_distance_smoothed_squared, gradient @ all_gradients
-        )
+        return violations
 
     def plan(self, q_path, init_path=None):
         """
@@ -594,40 +643,59 @@ class CubicTrajectoryOptimization:
         )
         prog.AddCost(self._total_time_cost, h)
 
-        # Collision checking by sampling points along the entire trajectory.
+        # Collision checking by sampling points along each trajectory segment.
+        # Each segment gets its own constraints, which only depend on that segment's variables,
+        # so the solver can exploit the sparsity of the problem.
         link_list = self.options.collision_link_list
-        if self.options.check_collisions and len(link_list) > 0:
-            all_pairs = get_collision_pair_indices_from_bodies(
+        check_collisions = self.options.check_collisions and len(link_list) > 0
+        if check_collisions:
+            collision_pairs = get_collision_pair_indices_from_bodies(
                 self.model, self.collision_model, link_list
             )
-            num_pairs = len(all_pairs)
+            segment_vars = [
+                np.concatenate([x[k], x_d[k], x_d[k + 1], xc_d[k], [h[k]]])
+                for k in range(num_waypoints - 1)
+            ]
 
-            total_points = (num_waypoints - 1) * self.options.samples_per_segment
-            # The minimum distance values are smoothed in the constraint such that
-            # a value of 1.0 or lower satisfies the constraint.
-            min_dist_val = -np.inf * np.ones(total_points * num_pairs)
-            max_dist_val = 1.0 * np.ones(total_points * num_pairs)
-            collision_expr = partial(
-                self._collision_constraint,
-                num_waypoints=num_waypoints,
-                num_dofs=num_dofs,
-                samples_per_segment=self.options.samples_per_segment,
-                collision_pairs=all_pairs,
-                min_allowable_dist=self.options.min_collision_dist,
-                influence_dist=self.options.collision_influence_dist,
-            )
-            vars = np.concat([x.flatten(), x_d.flatten(), xc_d.flatten(), h.flatten()])
-            prog.AddConstraint(collision_expr, min_dist_val, max_dist_val, vars)
+            def segment_collision_expr(steps):
+                return partial(
+                    self._collision_constraint,
+                    num_dofs=num_dofs,
+                    steps=steps,
+                    collision_pairs=collision_pairs,
+                    min_allowable_dist=self.options.min_collision_dist,
+                    influence_dist=self.options.collision_influence_dist,
+                )
+
+            def add_collision_constraint(k, steps):
+                # The minimum distance values are smoothed in the constraint such that
+                # a value of 1.0 or lower satisfies the constraint.
+                num_rows = len(steps) * len(collision_pairs)
+                prog.AddConstraint(
+                    segment_collision_expr(steps),
+                    -np.inf * np.ones(num_rows),
+                    np.ones(num_rows),
+                    segment_vars[k],
+                )
+
+            base_steps = list(np.linspace(0.0, 1.0, self.options.samples_per_segment))
+            for k in range(num_waypoints - 1):
+                add_collision_constraint(k, base_steps)
+            # Tracks the number of uniformly spaced collision samples per segment, for refinement.
+            num_segment_samples = [len(base_steps)] * (num_waypoints - 1)
 
             # Optionally add a cost for collision avoidance.
             # Since the smoothed minimum distance is 1.0 at the constraint limit and
             # increases further into collision, we want to minimize this value.
             coll_cost_weight = self.options.collision_avoidance_cost_weight
             if coll_cost_weight > 0.0:
-                prog.AddCost(
-                    lambda var: -coll_cost_weight * max(collision_expr(var))[0],
-                    vars,
-                )
+                for k in range(num_waypoints - 1):
+                    expr = segment_collision_expr(base_steps)
+                    prog.AddCost(
+                        lambda var, expr=expr: coll_cost_weight
+                        * max(expr(var).flatten()),
+                        segment_vars[k],
+                    )
 
         # Set initial conditions to help search.
         if init_path or fully_specified_path:
@@ -650,16 +718,52 @@ class CubicTrajectoryOptimization:
         prog.SetInitialGuess(x_d, np.zeros((num_waypoints, num_dofs)))
         prog.SetInitialGuess(xc_d, np.zeros((num_waypoints - 1, num_dofs)))
 
-        # Solve the program.
-        solver_options = SolverOptions()
-        solver_options.SetOption(
-            SnoptSolver.id(), "Time limit", self.options.max_planning_time
-        )
-        solver_options.SetOption(SnoptSolver.id(), "Timing level", 3)
-        result = Solve(prog, solver_options=solver_options)
-        if not result.is_success():
-            print("Trajectory optimization failed.")
-            return None
+        # Solve the program. If collisions are checked, densely check the solution and
+        # re-solve with additional collision samples wherever the minimum distance is violated.
+        start_time = time.monotonic()
+        num_refinements = 0
+        while True:
+            remaining_time = self.options.max_planning_time - (
+                time.monotonic() - start_time
+            )
+            if remaining_time <= 0.0:
+                print("Trajectory optimization failed: ran out of planning time.")
+                return None
+            solver_options = SolverOptions()
+            solver_options.SetOption(SnoptSolver.id(), "Time limit", remaining_time)
+            solver_options.SetOption(SnoptSolver.id(), "Timing level", 3)
+            result = Solve(prog, solver_options=solver_options)
+            if not result.is_success():
+                print("Trajectory optimization failed.")
+                return None
+            if not check_collisions:
+                break
+
+            violations = self._find_collision_violations(
+                result.GetSolution(x),
+                result.GetSolution(x_d),
+                result.GetSolution(xc_d),
+                result.GetSolution(h),
+                collision_pairs,
+            )
+            if not violations:
+                break
+            if num_refinements >= self.options.max_collision_refinements:
+                print(
+                    "Trajectory optimization failed: trajectory still violates the minimum "
+                    f"collision distance after {num_refinements} refinements."
+                )
+                return None
+            num_refinements += 1
+            # For each violating segment, add samples at the violations themselves, and also double
+            # the uniform sample density. Adding only the violating points can chase a violation that
+            # moves slightly with every re-solve, whereas densifying guarantees it is eventually caught.
+            for k, steps in violations.items():
+                num_samples = 2 * num_segment_samples[k] - 1
+                midpoints = list(np.linspace(0.0, 1.0, num_samples)[1::2])
+                num_segment_samples[k] = num_samples
+                add_collision_constraint(k, steps + midpoints)
+            prog.SetInitialGuessForAllVariables(result.get_x_val())
 
         # Unpack the values.
         h_opt = result.GetSolution(h)

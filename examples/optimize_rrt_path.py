@@ -43,11 +43,15 @@ if __name__ == "__main__":
     viz.loadViewerModel()
     viz.displayCollisions(True)  # Enable to show collision spheres
 
-    distance_padding = 0.001
+    # Clearance used for the start/goal states and the RRT path.
+    distance_padding = 0.005
+    # Minimum distance enforced by the optimizer.
+    # This must be smaller than `distance_padding`, or the problem is infeasible from the start.
+    min_collision_dist = 0.002
 
     def random_valid_state():
         return get_random_collision_free_state(
-            model, collision_model, distance_padding=0.01
+            model, collision_model, distance_padding=distance_padding
         )
 
     while True:
@@ -71,7 +75,7 @@ if __name__ == "__main__":
             max_planning_time=10.0,
             fast_return=True,
             goal_biasing_probability=0.15,
-            collision_distance_padding=0.01,
+            collision_distance_padding=distance_padding,
         )
         print("")
         print(f"Planning a path...")
@@ -88,7 +92,7 @@ if __name__ == "__main__":
         dt = 0.025
         options = CubicTrajectoryOptimizationOptions(
             num_waypoints=len(q_path),
-            samples_per_segment=7,
+            samples_per_segment=11,
             min_segment_time=0.5,
             max_segment_time=10.0,
             min_vel=-1.5,
@@ -99,7 +103,7 @@ if __name__ == "__main__":
             max_jerk=1.0,
             max_planning_time=30.0,
             check_collisions=True,
-            min_collision_dist=distance_padding,
+            min_collision_dist=min_collision_dist,
             collision_influence_dist=0.05,
             collision_avoidance_cost_weight=0.0,
             collision_link_list=[

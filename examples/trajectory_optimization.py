@@ -28,12 +28,12 @@ if __name__ == "__main__":
     # since many straight-line paths will be subject to local minima.
     # This can be addressed by using a motion planner to seed the optimization problem,
     # which is demonstrated in the `optimize_rrt_path.py` example.
-    avoid_collisions = False
+    avoid_collisions = True
 
     # Create models and data.
-    # NOTE: If collision avoidance is enabled, we usesphere collisions since they behave better with optimization.
+    # NOTE: If collision avoidance is enabled, we use sphere collisions since they behave better with optimization.
     model, collision_model, visual_model = load_models(
-        use_sphere_collisions=not avoid_collisions
+        use_sphere_collisions=avoid_collisions
     )
     add_self_collisions(model, collision_model)
     if avoid_collisions:
@@ -60,7 +60,9 @@ if __name__ == "__main__":
         max_jerk=1.0,
         max_planning_time=30.0,
         check_collisions=avoid_collisions,
-        min_collision_dist=0.001,
+        # This must be smaller than the start/goal clearance (`distance_padding`)
+        # below, or the problem is infeasible from the start.
+        min_collision_dist=0.002,
         collision_influence_dist=0.05,
         collision_avoidance_cost_weight=0.0,
         collision_link_list=[
@@ -73,9 +75,11 @@ if __name__ == "__main__":
         ],
     )
 
+    distance_padding = 0.005
+
     def random_valid_state():
         return get_random_collision_free_state(
-            model, collision_model, distance_padding=0.01
+            model, collision_model, distance_padding=distance_padding
         )
 
     while True:
