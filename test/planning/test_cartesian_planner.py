@@ -1,7 +1,7 @@
 import numpy as np
 import pinocchio
 import pytest
-from scipy.spatial.transform import Rotation
+from scipy.spatial.transform import Rotation, Slerp
 
 from pyroboplan.core.utils import extract_cartesian_pose
 from pyroboplan.ik.differential_ik import DifferentialIk, DifferentialIkOptions
@@ -284,22 +284,41 @@ def test_failure_preserves_caller_state_and_return_shape():
 
 
 def plan_poses(waypoints, dt=0.01, **options):
-    """Isolate the Cartesian reference from the accuracy of an IK solver."""
-
-    class PassThroughIk:
-        def solve(self, frame, target, init_state):
-            return init_state
-
+    """Solve the test paths with three translation axes and a spherical wrist."""
+    model = pinocchio.Model()
+    identity = pinocchio.SE3.Identity()
+    base = model.addJoint(0, pinocchio.JointModelTranslation(), identity, "xyz")
+    wrist = model.addJoint(base, pinocchio.JointModelSphericalZYX(), identity, "tip")
+    model.addJointFrame(wrist)
+    data = model.createData()
+    ik = solver(model, data, max_translation_error=1e-4, max_rotation_error=1e-4)
     planner = CartesianPlanner(
-        pinocchio.Model(),
-        "tip",
-        waypoints,
-        PassThroughIk(),
-        CartesianPlannerOptions(**options),
+        model, "tip", waypoints, ik, CartesianPlannerOptions(**options)
     )
-    success, times, _ = planner.generate([], dt)
+    success, times, states = planner.generate(np.zeros(model.nq), dt)
     assert success
+    for target, state in zip(planner.generated_tforms, states.T, strict=True):
+        assert_pose_close(target, pose(model, data, state))
     return times, planner.generated_tforms
+
+
+@pytest.mark.parametrize("blend_radius", [0.0, 0.1])
+def test_half_turn_follows_slerp(blend_radius):
+    # Both directions reach the same endpoint. Check the midpoint as well.
+    start = Rotation.from_euler("z", 90, degrees=True)
+    end = Rotation.from_euler("z", 180, degrees=True) * start
+    waypoints = [pinocchio.SE3(r.as_matrix(), np.zeros(3)) for r in (start, end)]
+    times, poses = plan_poses(
+        waypoints,
+        dt=1.0,
+        max_angular_velocity=np.pi,
+        max_angular_acceleration=np.pi,
+        blend_radius=blend_radius,
+    )
+    np.testing.assert_allclose(times, [0, 1, 2])
+    rotations = Rotation.from_matrix([p.rotation for p in waypoints])
+    expected = Slerp([0, 2], rotations)(1).as_matrix()
+    np.testing.assert_allclose(poses[1].rotation, expected, atol=1e-12)
 
 
 def test_blend_right_angle():
@@ -356,7 +375,7 @@ def test_blend_changing_rotation_axis(last_position):
         max_angular_velocity=1.5,
         max_angular_acceleration=1.5,
     )
-    # Recover spatial velocities from the actual poses, including both joins.
+    # Recover spatial velocities from the planned poses, including both joins.
     rotations = Rotation.from_matrix([p.rotation for p in poses])
     dt = np.diff(times)[:, None]
     omega = (rotations[1:] * rotations[:-1].inv()).as_rotvec() / dt
@@ -422,5 +441,7 @@ def test_blending_subdivided_straight_line():
 
 @pytest.mark.parametrize("count", [0, 1, 2])
 def test_blending_needs_motion(count):
+    rotation = Rotation.from_euler("xyz", [0.1, 0.2, 0.3]).as_matrix()
+    waypoint = pinocchio.SE3(rotation, np.ones(3))
     with pytest.raises(ValueError, match="distinct"):
-        plan_poses([pinocchio.SE3.Identity()] * count, blend_radius=0.1)
+        plan_poses([waypoint] * count, blend_radius=0.1)
