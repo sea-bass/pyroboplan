@@ -4,6 +4,7 @@ import numpy as np
 import pinocchio
 from scipy.spatial.transform import Rotation, Slerp
 
+from pyroboplan.planning._cartesian_blend import blended_segments
 from pyroboplan.trajectory.trapezoidal_velocity import TrapezoidalVelocityTrajectory
 
 
@@ -17,6 +18,7 @@ class CartesianPlannerOptions:
         max_linear_acceleration=1.0,
         max_angular_velocity=1.0,
         max_angular_acceleration=1.0,
+        blend_radius=0.0,
     ):
         """
         Initializes a set of Cartesian planning options.
@@ -34,6 +36,12 @@ class CartesianPlannerOptions:
                 The maximum angular velocity magnitude, in radians per second.
             max_angular_acceleration : float
                 The maximum angular acceleration magnitude, in radians per second squared.
+            blend_radius : float
+                Distance in meters before and after each intermediate waypoint
+                over which to blend position and orientation. Limited to half
+                the length of either neighboring move. A positive radius
+                requires trapezoidal scaling and can bypass intermediate poses.
+                The default of zero keeps the original waypoint interpolation.
         """
         self.use_trapezoidal_scaling = use_trapezoidal_scaling
 
@@ -49,6 +57,11 @@ class CartesianPlannerOptions:
         if max_angular_acceleration <= 0:
             raise ValueError("Max angular acceleration must be positive.")
         self.max_angular_acceleration = max_angular_acceleration
+        if not np.isfinite(blend_radius) or blend_radius < 0:
+            raise ValueError("Blend radius must be finite and nonnegative.")
+        if blend_radius > 0 and not use_trapezoidal_scaling:
+            raise ValueError("Blending requires trapezoidal scaling.")
+        self.blend_radius = blend_radius
 
 
 class CartesianPlanner:
@@ -90,6 +103,13 @@ class CartesianPlanner:
         self.tforms = [pinocchio.SE3(tform) for tform in tforms]
         self.ik_solver = ik_solver
         self.options = options
+
+        self._blending = options.blend_radius > 0
+        if self._blending:
+            self.segments = blended_segments(self.tforms, options)
+            if not self.segments:
+                raise ValueError("Blending requires at least two distinct poses.")
+            return
 
         # Generate the segments
         cur_time = 0.0
@@ -146,6 +166,24 @@ class CartesianPlanner:
 
             cur_time = final_time
 
+    def _pose_at(self, segment_idx, t, t_prev):
+        """Evaluate a segment at the elapsed time since its start."""
+        traj, end_time = self.segments[segment_idx]
+        elapsed = t - t_prev
+        if self._blending:
+            return traj(elapsed)
+
+        start = self.tforms[segment_idx]
+        end = self.tforms[segment_idx + 1]
+        if traj is None:
+            alpha = elapsed / (end_time - t_prev)
+        else:
+            alpha, _, _ = traj.evaluate(min(elapsed, traj.segment_times[-1]))
+        p = alpha * end.translation + (1.0 - alpha) * start.translation
+        rotations = Rotation.from_matrix([start.rotation, end.rotation])
+        R = Slerp([0.0, 1.0], rotations)(alpha).as_matrix()
+        return pinocchio.SE3(R, p)
+
     def generate(self, q_init, dt):
         """
         Generates a set of joint trajectories from the Cartesian plan at a specified sample time.
@@ -169,7 +207,11 @@ class CartesianPlanner:
         t_start = 0
         t_final = self.segments[-1][1]
         t_vec = np.arange(t_start, t_final, dt)
-        if t_vec[-1] != t_final:
+        # Adding the blend durations can leave the last sample a few
+        # floating-point steps short of the endpoint.
+        if self._blending and np.isclose(t_vec[-1], t_final, rtol=1e-12, atol=0):
+            t_vec[-1] = t_final
+        elif t_vec[-1] != t_final:
             t_vec = np.append(t_vec, t_final)
         num_pts = len(t_vec)
 
@@ -177,59 +219,23 @@ class CartesianPlanner:
         q[:, 0] = q_init
 
         q_cur = np.array(q_init, dtype=float, copy=True)
-        idx = 0
         segment_idx = 0
         t_prev = 0
-        t_final_cur = 0
 
-        while idx < num_pts:
-            t = t_vec[idx]
-
-            traj_cur, t_final_cur = self.segments[segment_idx]
-            tform_prev = self.tforms[segment_idx]
-            tform_next = self.tforms[segment_idx + 1]
-            slerp = Slerp(
-                [0.0, 1.0],
-                Rotation.concatenate(
-                    [
-                        Rotation.from_matrix(tform_prev.rotation),
-                        Rotation.from_matrix(tform_next.rotation),
-                    ]
-                ),
-            )
-
-            if t <= t_final_cur:
-                # Find the normalized interpolation time.
-                dt = t - t_prev
-                if self.options.use_trapezoidal_scaling:
-                    dt = min(dt, traj_cur.segment_times[-1])  # Avoids numerical issues?
-                    alpha, _, _ = traj_cur.evaluate(dt)
-                else:
-                    alpha = dt / (t_final_cur - t_prev)
-
-                # Interpolate position and rotation separately.
-                p = (
-                    alpha * tform_next.translation
-                    + (1.0 - alpha) * tform_prev.translation
-                )
-                R = slerp(alpha).as_matrix()
-                tform = pinocchio.SE3(R, p)
-                self.generated_tforms.append(tform)
-
-                # Solve IK.
-                q_sol = self.ik_solver.solve(self.target_frame, tform, init_state=q_cur)
-                if q_sol is not None:
-                    q[:, idx] = q_sol
-                    # Warm-start from the accepted solution, independently of
-                    # whether the solver modifies or replaces its initial state.
-                    q_cur = np.array(q_sol, dtype=float, copy=True)
-                else:
-                    print(f"Failed to solve on point {idx + 1} out of {num_pts}")
-                    return False, t_vec, q
-
-                idx += 1
-            else:
+        for idx, t in enumerate(t_vec):
+            while t > self.segments[segment_idx][1]:
+                t_prev = self.segments[segment_idx][1]
                 segment_idx += 1
-                t_prev = t_final_cur
+
+            tform = self._pose_at(segment_idx, t, t_prev)
+            self.generated_tforms.append(tform)
+            q_sol = self.ik_solver.solve(self.target_frame, tform, init_state=q_cur)
+            if q_sol is None:
+                print(f"Failed to solve on point {idx + 1} out of {num_pts}")
+                return False, t_vec, q
+            q[:, idx] = q_sol
+            # Warm-start from the accepted solution, independently of
+            # whether the solver modifies or replaces its initial state.
+            q_cur = np.array(q_sol, dtype=float, copy=True)
 
         return True, t_vec, q

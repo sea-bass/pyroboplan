@@ -143,6 +143,33 @@ For motion planning along a task-space (or Cartesian) trajectory, check out the 
     :width: 600
     :alt: Path output from a Cartesian planner.
 
+Blending Cartesian waypoints
+"""""""""""""""""""""""""""""
+
+If you approximate a circle with straight moves, the default trapezoidal timing brings the hand to rest at every corner.
+When the intermediate poses are guides, you can round the corners by setting a blend radius in meters.
+
+.. code-block:: python
+
+    options = CartesianPlannerOptions(blend_radius=0.02)
+    planner = CartesianPlanner(model, target_frame, waypoints, ik, options)
+
+Here the hand starts turning 2 cm before each waypoint and finishes 2 cm along the next move.
+The planner shortens the radius to at most half of either adjacent move so the blends cannot overlap.
+Position and orientation both change smoothly through the turn, so the hand may miss the intermediate pose.
+Keep the radius at zero if you need to reach each pose exactly.
+
+The :examples:`Cartesian blending example <cartesian_blending.py>` compares the same Panda motion with and without blending.
+The black dots mark the requested waypoints.
+
+.. image:: _static/images/cartesian_blending.png
+    :width: 760
+    :alt: The hand rounds each corner and keeps moving instead of stopping between straight moves.
+
+The planner chooses the speed at each turn using the linear and angular velocity and acceleration limits.
+The path starts and ends at rest, and the hand still stops at reversals and for in-place rotations.
+These limits apply to the Cartesian reference. Check the resulting joint motion and clearance separately, especially where the path cuts a corner.
+
 
 Trajectory Generation
 ^^^^^^^^^^^^^^^^^^^^^

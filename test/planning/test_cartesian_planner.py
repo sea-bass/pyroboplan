@@ -31,8 +31,10 @@ def test_invalid_cartesian_planner_options(max_vals):
         )
 
 
-@pytest.mark.parametrize("use_trapezoidal_scaling", [True, False])
-def test_cartesian_planner(use_trapezoidal_scaling):
+@pytest.mark.parametrize(
+    "use_trapezoidal_scaling, blend_radius", [(True, 0.0), (False, 0.0), (True, 0.05)]
+)
+def test_cartesian_planner(use_trapezoidal_scaling, blend_radius):
     model, collision_model, _ = load_models()
     add_self_collisions(model, collision_model)
     data = model.createData()
@@ -59,6 +61,7 @@ def test_cartesian_planner(use_trapezoidal_scaling):
     dt = 0.05
     options = CartesianPlannerOptions(
         use_trapezoidal_scaling=use_trapezoidal_scaling,
+        blend_radius=blend_radius,
     )
     planner = CartesianPlanner(model, target_frame, tforms, ik, options=options)
     success, t_vec, q_vec = planner.generate(q_start, dt)
@@ -66,6 +69,9 @@ def test_cartesian_planner(use_trapezoidal_scaling):
     assert success
     assert q_vec.shape[0] == model.nq
     assert q_vec.shape[1] == len(t_vec)
+    for target, state in zip(planner.generated_tforms, q_vec.T):
+        actual = extract_cartesian_pose(model, target_frame, state, data=data)
+        assert_pose_close(target, actual)
 
 
 def test_cartesian_planner_failure():
@@ -275,3 +281,145 @@ def test_failure_preserves_caller_state_and_return_shape():
     assert states.shape == (2, len(times))
     assert len(planner.generated_tforms) <= len(times)
     np.testing.assert_array_equal(initial, [0.1, 0.2])
+
+
+def plan_poses(waypoints, dt=0.01, **options):
+    """Isolate the Cartesian reference from the accuracy of an IK solver."""
+
+    class PassThroughIk:
+        def solve(self, frame, target, init_state):
+            return init_state
+
+    planner = CartesianPlanner(
+        pinocchio.Model(),
+        "tip",
+        waypoints,
+        PassThroughIk(),
+        CartesianPlannerOptions(**options),
+    )
+    success, times, _ = planner.generate([], dt)
+    assert success
+    return times, planner.generated_tforms
+
+
+def test_blend_right_angle():
+    waypoints = [
+        pinocchio.SE3(np.eye(3), np.array(p, dtype=float))
+        for p in [(0, 0, 0), (1, 0, 0), (1, 1, 0)]
+    ]
+    stop_times, _ = plan_poses(waypoints, max_linear_velocity=0.5)
+    times, poses = plan_poses(waypoints, blend_radius=0.2, max_linear_velocity=0.5)
+    positions = np.array([pose.translation for pose in poses])
+
+    # At 0.5 m/s, accelerating over the first 0.125 m takes 0.5 s.
+    # Reach the blend at 1.85 s and spend 0.8 s turning through 90 degrees.
+    assert stop_times[-1] == pytest.approx(5.0)
+    assert times[-1] == pytest.approx(4.5)
+    np.testing.assert_allclose(
+        positions[[0, 185, 225, 265, -1]],
+        [[0, 0, 0], [0.8, 0, 0], [0.95, 0.05, 0], [1, 0.2, 0], [1, 1, 0]],
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        (positions[226] - positions[224]) / 0.02, [0.25, 0.25, 0]
+    )
+    distances = np.linalg.norm(positions[185:266] - waypoints[1].translation, axis=1)
+    assert distances.max() <= 0.2 + 1e-12
+
+
+@pytest.mark.parametrize("radius", [-0.01, np.inf, np.nan])
+def test_invalid_blend_radius(radius):
+    with pytest.raises(ValueError, match="Blend radius"):
+        CartesianPlannerOptions(blend_radius=radius)
+
+
+def test_blending_requires_trapezoidal_scaling():
+    with pytest.raises(ValueError, match="trapezoidal"):
+        CartesianPlannerOptions(use_trapezoidal_scaling=False, blend_radius=0.1)
+
+
+@pytest.mark.parametrize("last_position", [[0.5, 0.5, 0.0], [1.0, 0.0, 0.0]])
+def test_blend_changing_rotation_axis(last_position):
+    # A change of rotation axis needs a blend even on a straight path.
+    start = Rotation.from_euler("z", 0.7)
+    mid = Rotation.from_euler("x", 2.0) * start
+    end = Rotation.from_euler("y", -2.0) * mid
+    waypoints = [
+        pinocchio.SE3(start.as_matrix(), np.zeros(3)),
+        pinocchio.SE3(mid.as_matrix(), np.array([0.5, 0.0, 0.0])),
+        pinocchio.SE3(end.as_matrix(), np.array(last_position)),
+    ]
+    times, poses = plan_poses(
+        waypoints,
+        dt=0.005,
+        blend_radius=0.25,
+        max_angular_velocity=1.5,
+        max_angular_acceleration=1.5,
+    )
+    # Recover spatial velocities from the actual poses, including both joins.
+    rotations = Rotation.from_matrix([p.rotation for p in poses])
+    dt = np.diff(times)[:, None]
+    omega = (rotations[1:] * rotations[:-1].inv()).as_rotvec() / dt
+    accel = np.diff(omega, axis=0) / ((dt[:-1] + dt[1:]) / 2)
+    assert np.max(np.linalg.norm(omega, axis=1)) == pytest.approx(1.5, abs=1e-6)
+    assert np.max(np.linalg.norm(accel, axis=1)) == pytest.approx(1.5, abs=1e-5)
+    np.testing.assert_allclose(
+        poses[0].homogeneous, waypoints[0].homogeneous, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        poses[-1].homogeneous, waypoints[-1].homogeneous, atol=1e-12
+    )
+
+
+def test_adjacent_blends_on_a_short_leg():
+    # The blends touch halfway along the 2 cm leg. The sharper second
+    # turn also limits how fast the arm can exit the first one.
+    waypoints = [
+        pinocchio.SE3(np.eye(3), np.array([x, y, 0.0]))
+        for x, y in [(0, 0), (0.5, 0), (0.5, 0.02), (0.55, -0.03)]
+    ]
+    times, poses = plan_poses(waypoints, dt=0.001, blend_radius=0.1)
+    positions = np.array([p.translation for p in poses])
+    dt = np.diff(times)[:, None]
+    v = np.diff(positions, axis=0) / dt
+    accel = np.diff(v, axis=0) / ((dt[:-1] + dt[1:]) / 2)
+    assert np.max(np.linalg.norm(accel, axis=1)) <= 1.0 + 1e-6
+    join = np.argmin(np.linalg.norm(positions - [0.5, 0.01, 0], axis=1))
+    # A 135 degree turn changes the velocity by 2*v*sin(135/2) over 0.02/v seconds.
+    expected = np.sqrt(0.02 / (2 * np.sin(np.deg2rad(135 / 2))))
+    assert v[join, 1] == pytest.approx(expected, abs=0.002)
+    np.testing.assert_allclose(positions[-1], waypoints[-1].translation, atol=1e-12)
+
+
+def test_blending_keeps_reversals_and_in_place_rotations():
+    turn = Rotation.from_euler("z", 1.0).as_matrix()
+    waypoints = [
+        pinocchio.SE3(np.eye(3), np.zeros(3)),
+        pinocchio.SE3(np.eye(3), np.array([1.0, 0.0, 0.0])),
+        pinocchio.SE3(np.eye(3), np.zeros(3)),
+        pinocchio.SE3(turn, np.zeros(3)),
+        pinocchio.SE3(turn, np.array([0.0, 1.0, 0.0])),
+    ]
+    times, poses = plan_poses(waypoints, dt=2.0, blend_radius=0.2)
+    np.testing.assert_allclose(times, [0, 2, 4, 6, 8])
+    for expected, actual in zip(waypoints, poses):
+        np.testing.assert_allclose(actual.homogeneous, expected.homogeneous, atol=1e-12)
+
+
+def test_blending_subdivided_straight_line():
+    waypoints = [
+        pinocchio.SE3(np.eye(3), np.array([x, 0.0, 0.0]))
+        for x in np.linspace(0, 1, 151)
+    ]
+    # Subdividing a straight move should leave its acceleration ramps intact.
+    times, poses = plan_poses(waypoints, blend_radius=0.05)
+    direct_times, direct = plan_poses([waypoints[0], waypoints[-1]])
+    np.testing.assert_allclose(times, direct_times)
+    np.testing.assert_allclose(
+        [p.translation for p in poses], [p.translation for p in direct], atol=1e-12
+    )
+
+
+def test_blending_needs_motion():
+    with pytest.raises(ValueError, match="distinct"):
+        plan_poses([pinocchio.SE3.Identity()] * 2, blend_radius=0.1)
