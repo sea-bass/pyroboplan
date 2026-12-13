@@ -420,6 +420,7 @@ def test_blending_subdivided_straight_line():
     )
 
 
-def test_blending_needs_motion():
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_blending_needs_motion(count):
     with pytest.raises(ValueError, match="distinct"):
-        plan_poses([pinocchio.SE3.Identity()] * 2, blend_radius=0.1)
+        plan_poses([pinocchio.SE3.Identity()] * count, blend_radius=0.1)
