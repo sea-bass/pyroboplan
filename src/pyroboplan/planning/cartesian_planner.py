@@ -122,8 +122,8 @@ class CartesianPlanner:
         n = max(0, len(self.tforms) - 1)
 
         # Each direction gives the translation and rotation per meter
-        # of travel in the world frame. Multiplying it by the speed gives
-        # both velocities. For a rotation in place, use radians instead.
+        # of travel in the world frame, or per radian for a rotation in
+        # place. Multiplying it by the speed gives both velocities.
         directions = []
         in_place = []
         lengths = np.zeros(n)
@@ -146,9 +146,9 @@ class CartesianPlanner:
                 directions.append(pinocchio.Motion.Zero())
                 continue
 
-            # Translation and rotation each have their own limits. Find how
-            # much of the move each one allows per second, as a fraction,
-            # and let the slower one set the pace.
+            # Translation and rotation each have their own limits. Scale
+            # them by the size of the move, so a rate of 1 covers the whole
+            # move in one second, and let the slower one set the pace.
             max_rate = 1 / max(
                 distance / options.max_linear_velocity,
                 angle / options.max_angular_velocity,
@@ -158,7 +158,8 @@ class CartesianPlanner:
                 angle / options.max_angular_acceleration,
             )
 
-            # Blend radii are in meters, so convert from fractions to meters.
+            # Blend radii are in meters, so measure the move in meters too.
+            # A rotation in place has no distance, so measure it in radians.
             lengths[i] = angle if in_place[i] else distance
             max_speed[i] = max_rate * lengths[i]
             acceleration[i] = max_rate_change * lengths[i]
