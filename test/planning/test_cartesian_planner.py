@@ -425,6 +425,52 @@ def test_blending_keeps_reversals_and_in_place_rotations():
         np.testing.assert_allclose(actual.homogeneous, expected.homogeneous, atol=1e-12)
 
 
+def test_blending_stops_at_in_place_rotations_with_rounding_error():
+    # Computing poses through a tool offset can move the tip by about 1e-16 m.
+    first = Rotation.from_euler("x", 60, degrees=True)
+    second = Rotation.from_euler("y", 60, degrees=True) * first
+    waypoints = [
+        pinocchio.SE3(np.eye(3), np.zeros(3)),
+        pinocchio.SE3(first.as_matrix(), np.array([1e-16, 0.0, 0.0])),
+        pinocchio.SE3(second.as_matrix(), np.array([1e-16, 1e-16, 0.0])),
+    ]
+    # Each turn takes 1.5 s, so the second sample should land on the middle pose.
+    times, poses = plan_poses(
+        waypoints,
+        dt=1.5,
+        max_angular_velocity=np.pi / 3,
+        max_angular_acceleration=2 * np.pi / 3,
+        blend_radius=0.02,
+    )
+    np.testing.assert_allclose(times, [0, 1.5, 3])
+    for expected, actual in zip(waypoints, poses, strict=True):
+        np.testing.assert_allclose(actual.homogeneous, expected.homogeneous, atol=1e-12)
+
+
+def test_linear_and_angular_limits_use_their_own_distance():
+    # Move 1 m while turning 2 rad. Translation limits the speed to half of
+    # the move per second, and rotation limits the acceleration to one move
+    # per second squared. That gives two 0.5 s ramps and a 1.5 s cruise.
+    turn = Rotation.from_euler("z", 2.0).as_matrix()
+    waypoints = [
+        pinocchio.SE3(np.eye(3), np.zeros(3)),
+        pinocchio.SE3(turn, np.array([1.0, 0.0, 0.0])),
+    ]
+    times, poses = plan_poses(
+        waypoints,
+        dt=0.25,
+        max_linear_velocity=0.5,
+        max_linear_acceleration=10.0,
+        max_angular_velocity=5.0,
+        max_angular_acceleration=2.0,
+    )
+    assert times[-1] == pytest.approx(2.5)
+    # After the first ramp the hand has covered an eighth of both distances.
+    np.testing.assert_allclose(poses[2].translation, [0.125, 0, 0], atol=1e-12)
+    angle = Rotation.from_matrix(poses[2].rotation).magnitude()
+    assert angle == pytest.approx(0.25)
+
+
 def test_blending_subdivided_straight_line():
     waypoints = [
         pinocchio.SE3(np.eye(3), np.array([x, 0.0, 0.0]))

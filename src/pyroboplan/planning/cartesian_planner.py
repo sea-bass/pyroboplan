@@ -4,6 +4,8 @@ import numpy as np
 import pinocchio
 from scipy.spatial.transform import Rotation
 
+from .utils import interpolate_cartesian_segment
+
 
 class CartesianPlannerOptions:
     """Options for Cartesian planning."""
@@ -123,9 +125,11 @@ class CartesianPlanner:
         # of travel in the world frame. Multiplying it by the speed gives
         # both velocities. For a rotation in place, use radians instead.
         directions = []
+        in_place = []
         lengths = np.zeros(n)
         max_speed = np.zeros(n)
         acceleration = np.zeros(n)
+        distance_tolerance = 1e-6
         for i, (start, end) in enumerate(zip(self.tforms, self.tforms[1:])):
             delta = end.translation - start.translation
             rotation = np.zeros(3)
@@ -136,21 +140,29 @@ class CartesianPlanner:
                 rotation = first.apply((first.inv() * last).as_rotvec())
             distance = np.linalg.norm(delta)
             angle = np.linalg.norm(rotation)
-            lengths[i] = distance if distance > 0 else angle
-            if lengths[i] == 0:
+            # Rounding can leave a rotation in place with a tiny translation.
+            in_place.append(angle > 0 and distance < distance_tolerance)
+            if distance == 0 and angle == 0:
                 directions.append(pinocchio.Motion.Zero())
                 continue
-            directions.append(pinocchio.Motion(delta, rotation) / lengths[i])
 
-            # The slower of translation and rotation sets the pace.
-            max_speed[i] = lengths[i] / max(
+            # Translation and rotation each have their own limits. Find how
+            # much of the move each one allows per second, as a fraction,
+            # and let the slower one set the pace.
+            max_rate = 1 / max(
                 distance / options.max_linear_velocity,
                 angle / options.max_angular_velocity,
             )
-            acceleration[i] = lengths[i] / max(
+            max_rate_change = 1 / max(
                 distance / options.max_linear_acceleration,
                 angle / options.max_angular_acceleration,
             )
+
+            # Blend radii are in meters, so convert from fractions to meters.
+            lengths[i] = angle if in_place[i] else distance
+            max_speed[i] = max_rate * lengths[i]
+            acceleration[i] = max_rate_change * lengths[i]
+            directions.append(pinocchio.Motion(delta, rotation) / lengths[i])
 
         # Trapezoidal moves start and end at rest. Without blending,
         # keep the speed at each intermediate waypoint at zero as well.
@@ -162,8 +174,8 @@ class CartesianPlanner:
             r = min(options.blend_radius, lengths[i - 1] / 2, lengths[i] / 2)
             if (
                 r == 0
-                or not incoming.linear.any()
-                or not outgoing.linear.any()
+                or in_place[i - 1]
+                or in_place[i]
                 or np.linalg.norm(incoming.linear + outgoing.linear)
                 < direction_tolerance
             ):
@@ -191,10 +203,11 @@ class CartesianPlanner:
             # gives two perpendicular terms, (b-a)/(2*r) and u*(1-u)*(b x a),
             # both scaled by v². Their combined magnitude peaks at u=1/2.
             cross = np.linalg.norm(np.cross(b, a))
-            angular_accel_per_v2 = np.hypot(spin_change / (2 * r), cross / 4)
-            if angular_accel_per_v2:
+            angular_accel_per_v_squared = np.hypot(spin_change / (2 * r), cross / 4)
+            if angular_accel_per_v_squared:
                 speed_sq[i] = min(
-                    speed_sq[i], options.max_angular_acceleration / angular_accel_per_v2
+                    speed_sq[i],
+                    options.max_angular_acceleration / angular_accel_per_v_squared,
                 )
 
         # Leave room to accelerate from the previous turn and brake for
@@ -250,50 +263,12 @@ class CartesianPlanner:
                 if end_time > time:
                     segment = (time, end_time, pose, velocity_in, velocity_out)
                     segments.append(segment)
-                    pose = self.interpolate_pose(segment, end_time)
+                    pose = interpolate_cartesian_segment(segment, end_time)
                     time = end_time
 
         if not segments:
             raise ValueError("Cartesian planning requires at least two distinct poses.")
         return segments
-
-    @staticmethod
-    def interpolate_pose(segment, t):
-        """
-        Evaluate the position and orientation at time t within a segment.
-
-        At elapsed time s in an interval of duration T, the two velocities
-        have weights 1 - s/T and s/T. Equal velocities give a cruise.
-        A zero velocity at one end gives an acceleration or braking ramp.
-        Different directions give a turn.
-
-        Parameters
-        ----------
-            segment : tuple
-                One interval returned by create_segments.
-            t : float
-                Time in seconds from the start of the plan.
-
-        Returns
-        -------
-            pinocchio.SE3
-                The target pose in the world frame.
-        """
-        start_time, end_time, start, velocity_in, velocity_out = segment
-        elapsed = t - start_time
-        # Integrate the weights to get the time spent in each direction.
-        outgoing_time = elapsed**2 / (2 * (end_time - start_time))
-        incoming_time = elapsed - outgoing_time
-
-        incoming = velocity_in * incoming_time
-        outgoing = velocity_out * outgoing_time
-        position = start.translation + incoming.linear + outgoing.linear
-        # Compose rotations in the world frame. Adding rotation vectors
-        # would give the wrong endpoint velocities when the axes differ.
-        rotation_in = Rotation.from_rotvec(incoming.angular)
-        rotation_out = Rotation.from_rotvec(outgoing.angular)
-        rotation = (rotation_out * rotation_in).as_matrix() @ start.rotation
-        return pinocchio.SE3(rotation, position)
 
     def generate(self, q_init, dt):
         """
@@ -336,7 +311,7 @@ class CartesianPlanner:
         for idx, t in enumerate(t_vec):
             while t > self.segments[segment_idx][1]:
                 segment_idx += 1
-            tform = self.interpolate_pose(self.segments[segment_idx], t)
+            tform = interpolate_cartesian_segment(self.segments[segment_idx], t)
             self.generated_tforms.append(tform)
             q_sol = self.ik_solver.solve(self.target_frame, tform, init_state=q_cur)
             if q_sol is None:
