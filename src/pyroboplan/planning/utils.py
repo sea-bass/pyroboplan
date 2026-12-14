@@ -1,6 +1,8 @@
 """Utilities for motion planning."""
 
 import numpy as np
+import pinocchio
+from scipy.spatial.transform import Rotation
 
 from ..core.utils import (
     check_collisions_at_state,
@@ -203,3 +205,42 @@ def discretized_joint_space_generator(model, step_size, generate_random=True):
     # Once we have iterated through all available points we return random samples.
     while generate_random:
         yield get_random_state(model)
+
+
+def interpolate_cartesian_segment(segment, t):
+    """
+    Finds the pose at time t within a segment of a Cartesian plan.
+
+    At elapsed time s in an interval of duration T, the two velocities
+    have weights 1 - s/T and s/T. Equal velocities give a cruise.
+    A zero velocity at one end gives an acceleration or braking ramp.
+    Different directions give a turn.
+
+    Parameters
+    ----------
+        segment : tuple
+            The start and end times in seconds, the starting pose, and the
+            initial and final Cartesian velocities in the world frame.
+        t : float
+            Time in seconds from the start of the plan.
+
+    Returns
+    -------
+        `pinocchio.SE3`
+            The target pose in the world frame.
+    """
+    start_time, end_time, start, velocity_in, velocity_out = segment
+    elapsed = t - start_time
+    # Integrate the weights to get the time spent in each direction.
+    outgoing_time = elapsed**2 / (2 * (end_time - start_time))
+    incoming_time = elapsed - outgoing_time
+
+    incoming = velocity_in * incoming_time
+    outgoing = velocity_out * outgoing_time
+    position = start.translation + incoming.linear + outgoing.linear
+    # Compose rotations in the world frame. Adding rotation vectors
+    # would give the wrong endpoint velocities when the axes differ.
+    rotation_in = Rotation.from_rotvec(incoming.angular)
+    rotation_out = Rotation.from_rotvec(outgoing.angular)
+    rotation = (rotation_out * rotation_in).as_matrix() @ start.rotation
+    return pinocchio.SE3(rotation, position)

@@ -64,6 +64,7 @@ options = CartesianPlannerOptions(
     max_linear_acceleration=0.5,
     max_angular_velocity=1.0,
     max_angular_acceleration=1.0,
+    blend_radius=0.0,  # Modify to add blending between waypoints if desired.
 )
 
 use_toppra = False

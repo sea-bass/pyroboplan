@@ -2,9 +2,9 @@
 
 import numpy as np
 import pinocchio
-from scipy.spatial.transform import Rotation, Slerp
+from scipy.spatial.transform import Rotation
 
-from pyroboplan.trajectory.trapezoidal_velocity import TrapezoidalVelocityTrajectory
+from .utils import interpolate_cartesian_segment
 
 
 class CartesianPlannerOptions:
@@ -17,6 +17,7 @@ class CartesianPlannerOptions:
         max_linear_acceleration=1.0,
         max_angular_velocity=1.0,
         max_angular_acceleration=1.0,
+        blend_radius=0.0,
     ):
         """
         Initializes a set of Cartesian planning options.
@@ -34,6 +35,12 @@ class CartesianPlannerOptions:
                 The maximum angular velocity magnitude, in radians per second.
             max_angular_acceleration : float
                 The maximum angular acceleration magnitude, in radians per second squared.
+            blend_radius : float
+                Distance in meters before and after each intermediate waypoint
+                over which to blend position and orientation. Limited to half
+                the length of either neighboring move. A positive radius
+                requires trapezoidal scaling and can bypass intermediate poses.
+                The default of zero keeps the original waypoint interpolation.
         """
         self.use_trapezoidal_scaling = use_trapezoidal_scaling
 
@@ -49,6 +56,11 @@ class CartesianPlannerOptions:
         if max_angular_acceleration <= 0:
             raise ValueError("Max angular acceleration must be positive.")
         self.max_angular_acceleration = max_angular_acceleration
+        if not np.isfinite(blend_radius) or blend_radius < 0:
+            raise ValueError("Blend radius must be finite and nonnegative.")
+        if blend_radius > 0 and not use_trapezoidal_scaling:
+            raise ValueError("Blending requires trapezoidal scaling.")
+        self.blend_radius = blend_radius
 
 
 class CartesianPlanner:
@@ -90,61 +102,174 @@ class CartesianPlanner:
         self.tforms = [pinocchio.SE3(tform) for tform in tforms]
         self.ik_solver = ik_solver
         self.options = options
+        self.segments = self.create_segments()
 
-        # Generate the segments
-        cur_time = 0.0
-        self.segments = []
-        for idx in range(1, len(self.tforms)):
-            tform_start = self.tforms[idx - 1]
-            tform_end = self.tforms[idx]
+    def create_segments(self):
+        """
+        Split the path into acceleration, cruise, braking and turning intervals.
 
-            # Figure out a time scaling.
-            tform_diff = tform_end.actInv(tform_start)
-            linear_distance = np.linalg.norm(tform_diff.translation)
-            angular_distance = Rotation.from_matrix(tform_diff.rotation).magnitude()
+        A stop is a waypoint with zero speed. A blend connects two moves
+        at the same speed, changing the direction of travel.
 
-            if options.use_trapezoidal_scaling:
-                # Use trapezoidal scaling limited by both the linear and angular velocities and accelerations.
-                if linear_distance > 0:
-                    normalized_linear_accel = (
-                        options.max_linear_acceleration / linear_distance
-                    )
-                    normalized_linear_vel = (
-                        options.max_linear_velocity / linear_distance
-                    )
-                else:
-                    normalized_linear_accel = normalized_linear_vel = np.inf
+        Returns
+        -------
+            list of tuples
+                Each segment contains the start and end times in seconds,
+                the starting pose, and the initial and final Cartesian
+                velocities in the world frame.
+        """
+        options = self.options
+        n = max(0, len(self.tforms) - 1)
 
-                if angular_distance > 0:
-                    normalized_angular_accel = (
-                        options.max_angular_acceleration / angular_distance
-                    )
-                    normalized_angular_vel = (
-                        options.max_angular_velocity / angular_distance
-                    )
-                else:
-                    normalized_angular_accel = normalized_angular_vel = np.inf
+        # Each direction gives the translation and rotation per meter
+        # of travel in the world frame, or per radian for a rotation in
+        # place. Multiplying it by the speed gives both velocities.
+        directions = []
+        in_place = []
+        lengths = np.zeros(n)
+        max_speed = np.zeros(n)
+        acceleration = np.zeros(n)
+        distance_tolerance = 1e-6
+        for i, (start, end) in enumerate(zip(self.tforms, self.tforms[1:])):
+            delta = end.translation - start.translation
+            rotation = np.zeros(3)
+            if not np.array_equal(start.rotation, end.rotation):
+                # Follow Slerp's choice of axis even for a half turn, then
+                # express the relative rotation in the world frame.
+                first, last = Rotation.from_matrix([start.rotation, end.rotation])
+                rotation = first.apply((first.inv() * last).as_rotvec())
+            distance = np.linalg.norm(delta)
+            angle = np.linalg.norm(rotation)
+            # Rounding can leave a rotation in place with a tiny translation.
+            in_place.append(angle > 0 and distance < distance_tolerance)
+            if distance == 0 and angle == 0:
+                directions.append(pinocchio.Motion.Zero())
+                continue
 
-                max_normalized_accel = min(
-                    normalized_linear_accel, normalized_angular_accel
+            # Translation and rotation each have their own limits. Scale
+            # them by the size of the move, so a rate of 1 covers the whole
+            # move in one second, and let the slower one set the pace.
+            max_rate = 1 / max(
+                distance / options.max_linear_velocity,
+                angle / options.max_angular_velocity,
+            )
+            max_rate_change = 1 / max(
+                distance / options.max_linear_acceleration,
+                angle / options.max_angular_acceleration,
+            )
+
+            # Blend radii are in meters, so measure the move in meters too.
+            # A rotation in place has no distance, so measure it in radians.
+            lengths[i] = angle if in_place[i] else distance
+            max_speed[i] = max_rate * lengths[i]
+            acceleration[i] = max_rate_change * lengths[i]
+            directions.append(pinocchio.Motion(delta, rotation) / lengths[i])
+
+        # Trapezoidal moves start and end at rest. Without blending,
+        # keep the speed at each intermediate waypoint at zero as well.
+        radii = np.zeros(n + 1)
+        speed_sq = np.zeros(n + 1)
+        direction_tolerance = 1e-12
+        for i in range(1, n):
+            incoming, outgoing = directions[i - 1 : i + 1]
+            r = min(options.blend_radius, lengths[i - 1] / 2, lengths[i] / 2)
+            if (
+                r == 0
+                or in_place[i - 1]
+                or in_place[i]
+                or np.linalg.norm(incoming.linear + outgoing.linear)
+                < direction_tolerance
+            ):
+                # Reach a reversal or an in-place rotation at rest.
+                continue
+
+            # At speed v it takes 2*r/v seconds to change direction.
+            # Linear acceleration is v² times the direction change / (2*r).
+            a, b = incoming.angular, outgoing.angular
+            turn = np.linalg.norm(outgoing.linear - incoming.linear)
+            spin_change = np.linalg.norm(b - a)
+            speed_sq[i] = min(max_speed[i - 1], max_speed[i]) ** 2
+            if turn < direction_tolerance and spin_change < direction_tolerance:
+                # An extra point along a straight move needs no blend.
+                continue
+
+            radii[i] = r
+            if turn:
+                speed_sq[i] = min(
+                    speed_sq[i], 2 * r * options.max_linear_acceleration / turn
                 )
-                max_normalized_vel = min(normalized_linear_vel, normalized_angular_vel)
 
-                traj = TrapezoidalVelocityTrajectory(
-                    np.array([0.0, 1.0]), max_normalized_vel, max_normalized_accel
+            # At fraction u of the turn the angular velocity is
+            # v*((1-u)*a + u*b), where a rotates about b. Differentiating
+            # gives two perpendicular terms, (b-a)/(2*r) and u*(1-u)*(b x a),
+            # both scaled by v². Their combined magnitude peaks at u=1/2.
+            cross = np.linalg.norm(np.cross(b, a))
+            angular_accel_per_v_squared = np.hypot(spin_change / (2 * r), cross / 4)
+            if angular_accel_per_v_squared:
+                speed_sq[i] = min(
+                    speed_sq[i],
+                    options.max_angular_acceleration / angular_accel_per_v_squared,
                 )
-                final_time = cur_time + traj.segment_times[-1]
-                self.segments.append((traj, final_time))
-            else:
-                # Use constant velocity at the specified max
-                constant_vel_time = max(
-                    linear_distance / options.max_linear_velocity,
-                    angular_distance / options.max_angular_velocity,
-                )
-                final_time = cur_time + constant_vel_time
-                self.segments.append((None, final_time))
 
-            cur_time = final_time
+        # Leave room to accelerate from the previous turn and brake for
+        # the next. Apply v1² <= v0² + 2*a*d in both directions.
+        straight_lengths = lengths - radii[:-1] - radii[1:]
+        max_change = 2 * acceleration * straight_lengths
+        for i in range(n):
+            speed_sq[i + 1] = min(speed_sq[i + 1], speed_sq[i] + max_change[i])
+        for i in reversed(range(n)):
+            speed_sq[i] = min(speed_sq[i], speed_sq[i + 1] + max_change[i])
+        speeds = np.sqrt(speed_sq)
+
+        segments = []
+        time = 0.0
+        for i, length in enumerate(straight_lengths):
+            direction = directions[i]
+            v0, v1 = speeds[i : i + 2]
+            phases = []
+            if length > 0 and options.use_trapezoidal_scaling:
+                # Without a cruise phase, the two ramps must cover the
+                # entire distance: (peak² - v0²)/(2*a) + (peak² - v1²)/(2*a).
+                accel = acceleration[i]
+                peak = min(max_speed[i], np.sqrt(accel * length + (v0**2 + v1**2) / 2))
+                up = (peak - v0) / accel
+                down = (peak - v1) / accel
+                ramp_distance = (v0 + peak) * up / 2 + (v1 + peak) * down / 2
+                cruise = direction * peak
+                phases = [
+                    (up, direction * v0, cruise),
+                    ((length - ramp_distance) / peak, cruise, cruise),
+                    (down, cruise, direction * v1),
+                ]
+            elif length > 0:
+                velocity = direction * max_speed[i]
+                phases = [(length / max_speed[i], velocity, velocity)]
+
+            # A turn is another ramp, this time between different directions.
+            if radii[i + 1] > 0:
+                turn_time = 2 * radii[i + 1] / v1
+                phases.append((turn_time, direction * v1, directions[i + 1] * v1))
+
+            # Anchor each straight move to its waypoint, skipping the part
+            # covered by the previous turn.
+            pose = self.tforms[i]
+            if radii[i] > 0:
+                offset = direction * radii[i]
+                pose = pinocchio.SE3(
+                    Rotation.from_rotvec(offset.angular).as_matrix() @ pose.rotation,
+                    pose.translation + offset.linear,
+                )
+            for duration, velocity_in, velocity_out in phases:
+                end_time = time + duration
+                if end_time > time:
+                    segment = (time, end_time, pose, velocity_in, velocity_out)
+                    segments.append(segment)
+                    pose = interpolate_cartesian_segment(segment, end_time)
+                    time = end_time
+
+        if not segments:
+            raise ValueError("Cartesian planning requires at least two distinct poses.")
+        return segments
 
     def generate(self, q_init, dt):
         """
@@ -169,7 +294,12 @@ class CartesianPlanner:
         t_start = 0
         t_final = self.segments[-1][1]
         t_vec = np.arange(t_start, t_final, dt)
-        if t_vec[-1] != t_final:
+        # Rounding can leave the last sample a few floating-point steps
+        # short of the endpoint. Include the exact final time only once.
+        time_tolerance = len(self.segments) * np.spacing(t_final)
+        if t_final - t_vec[-1] <= time_tolerance:
+            t_vec[-1] = t_final
+        else:
             t_vec = np.append(t_vec, t_final)
         num_pts = len(t_vec)
 
@@ -177,59 +307,20 @@ class CartesianPlanner:
         q[:, 0] = q_init
 
         q_cur = np.array(q_init, dtype=float, copy=True)
-        idx = 0
         segment_idx = 0
-        t_prev = 0
-        t_final_cur = 0
 
-        while idx < num_pts:
-            t = t_vec[idx]
-
-            traj_cur, t_final_cur = self.segments[segment_idx]
-            tform_prev = self.tforms[segment_idx]
-            tform_next = self.tforms[segment_idx + 1]
-            slerp = Slerp(
-                [0.0, 1.0],
-                Rotation.concatenate(
-                    [
-                        Rotation.from_matrix(tform_prev.rotation),
-                        Rotation.from_matrix(tform_next.rotation),
-                    ]
-                ),
-            )
-
-            if t <= t_final_cur:
-                # Find the normalized interpolation time.
-                dt = t - t_prev
-                if self.options.use_trapezoidal_scaling:
-                    dt = min(dt, traj_cur.segment_times[-1])  # Avoids numerical issues?
-                    alpha, _, _ = traj_cur.evaluate(dt)
-                else:
-                    alpha = dt / (t_final_cur - t_prev)
-
-                # Interpolate position and rotation separately.
-                p = (
-                    alpha * tform_next.translation
-                    + (1.0 - alpha) * tform_prev.translation
-                )
-                R = slerp(alpha).as_matrix()
-                tform = pinocchio.SE3(R, p)
-                self.generated_tforms.append(tform)
-
-                # Solve IK.
-                q_sol = self.ik_solver.solve(self.target_frame, tform, init_state=q_cur)
-                if q_sol is not None:
-                    q[:, idx] = q_sol
-                    # Warm-start from the accepted solution, independently of
-                    # whether the solver modifies or replaces its initial state.
-                    q_cur = np.array(q_sol, dtype=float, copy=True)
-                else:
-                    print(f"Failed to solve on point {idx + 1} out of {num_pts}")
-                    return False, t_vec, q
-
-                idx += 1
-            else:
+        for idx, t in enumerate(t_vec):
+            while t > self.segments[segment_idx][1]:
                 segment_idx += 1
-                t_prev = t_final_cur
+            tform = interpolate_cartesian_segment(self.segments[segment_idx], t)
+            self.generated_tforms.append(tform)
+            q_sol = self.ik_solver.solve(self.target_frame, tform, init_state=q_cur)
+            if q_sol is None:
+                print(f"Failed to solve on point {idx + 1} out of {num_pts}")
+                return False, t_vec, q
+            q[:, idx] = q_sol
+            # Warm-start from the accepted solution, independently of
+            # whether the solver modifies or replaces its initial state.
+            q_cur = np.array(q_sol, dtype=float, copy=True)
 
         return True, t_vec, q
