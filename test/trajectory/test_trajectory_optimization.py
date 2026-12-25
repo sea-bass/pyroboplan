@@ -155,13 +155,18 @@ def test_traj_opt_bad_limits():
     ]
 
     # Perform trajectory optimization
-    options = CubicTrajectoryOptimizationOptions(
-        num_waypoints=len(q_path),
-        max_vel=np.ones(6),  # Offending limits
-    )
-    planner = CubicTrajectoryOptimization(model, collision_model, options)
-    with pytest.raises(ValueError):
-        planner.plan(q_path)
+    for kwarg in [
+        {"max_vel": np.ones(6)},
+        {"init_vel": np.ones(6)},
+        {"final_accel": np.ones(6)},
+    ]:
+        options = CubicTrajectoryOptimizationOptions(
+            num_waypoints=len(q_path),
+            **kwarg,
+        )
+        planner = CubicTrajectoryOptimization(model, collision_model, options)
+        with pytest.raises(ValueError):
+            planner.plan(q_path)
 
 
 def test_traj_opt_empty_path():
@@ -197,6 +202,138 @@ def test_traj_opt_bad_num_waypoints():
     planner = CubicTrajectoryOptimization(model, collision_model, options)
     with pytest.raises(ValueError):
         planner.plan(q_path)
+
+
+def test_start_goal_traj_opt_boundary_conditions():
+    model, collision_model, _ = load_models()
+
+    q_start = np.zeros(9)
+    q_goal = np.array([0.3, 0.5, 0.0, 0.0, 0.4, 1.2, 0.0, 0.0, 0.0])
+    init_vel = np.array([0.1, 0.2, 0.0, 0.0, 0.1, 0.1, 0.0, 0.0, 0.0])
+    final_vel = np.array([-0.1, 0.1, 0.0, 0.0, -0.1, 0.0, 0.0, 0.0, 0.0])
+    init_accel = np.array([0.05, -0.05, 0.0, 0.02, -0.02, 0.01, 0.0, 0.0, 0.0])
+    final_accel = np.array([-0.05, 0.05, 0.0, -0.02, 0.02, -0.01, 0.0, 0.0, 0.0])
+    limits = {
+        "min_vel": -1.5,
+        "max_vel": 1.5,
+        "min_accel": -0.75,
+        "max_accel": 0.75,
+        "min_jerk": -1.0,
+        "max_jerk": 1.0,
+    }
+
+    options = CubicTrajectoryOptimizationOptions(
+        num_waypoints=5,
+        init_vel=init_vel,
+        final_vel=final_vel,
+        init_accel=init_accel,
+        final_accel=final_accel,
+        **limits,
+    )
+    traj = CubicTrajectoryOptimization(model, collision_model, options).plan(
+        [q_start, q_goal]
+    )
+    assert traj is not None
+
+    q, qd, qdd, _ = traj.evaluate(0.0)
+    assert q == pytest.approx(q_start)
+    assert qd == pytest.approx(init_vel)
+    assert qdd == pytest.approx(init_accel, abs=1e-4)
+
+    q, qd, qdd, _ = traj.evaluate(traj.segment_times[-1][-1])
+    assert q == pytest.approx(q_goal)
+    assert qd == pytest.approx(final_vel)
+    assert qdd == pytest.approx(final_accel, abs=1e-4)
+
+    for seg_times in traj.segment_times[1:]:
+        t = seg_times[0]
+        _, _, qdd_prev, _ = traj.evaluate(t - 1e-6)
+        _, _, qdd_next, _ = traj.evaluate(t + 1e-6)
+        assert qdd_next == pytest.approx(qdd_prev, abs=1e-4)
+
+    # With <= 4 waypoints, acceleration continuity is automatically disabled with a warning.
+    low_wp_options = CubicTrajectoryOptimizationOptions(
+        num_waypoints=3,
+        init_accel=0.0,
+        final_accel=0.0,
+        **limits,
+    )
+    with pytest.warns(UserWarning, match="Disabling acceleration continuity"):
+        traj_low = CubicTrajectoryOptimization(
+            model, collision_model, low_wp_options
+        ).plan([q_start, q_goal])
+    assert traj_low is not None
+    assert traj_low.evaluate(0.0)[2] == pytest.approx(np.zeros(9), abs=1e-4)
+    assert traj_low.evaluate(traj_low.segment_times[-1][-1])[2] == pytest.approx(
+        np.zeros(9), abs=1e-4
+    )
+
+
+def test_full_path_traj_opt_boundary_conditions():
+    model, collision_model, _ = load_models()
+
+    q_path = [
+        np.zeros(9),
+        np.array([0.0, 0.3, 0.0, 0.0, 0.2, 1.0, 0.0, 0.0, 0.0]),
+        np.array([0.3, 0.5, 0.0, 0.0, 0.4, 1.2, 0.0, 0.0, 0.0]),
+        np.array([0.2, 0.2, 0.0, 0.0, 0.1, 0.6, 0.0, 0.0, 0.0]),
+        np.zeros(9),
+    ]
+    limits = {
+        "min_vel": -1.5,
+        "max_vel": 1.5,
+        "min_accel": -0.75,
+        "max_accel": 0.75,
+        "min_jerk": -1.0,
+        "max_jerk": 1.0,
+    }
+
+    init_vel = np.array([0.1, 0.2, 0.0, 0.0, 0.1, 0.1, 0.0, 0.0, 0.0])
+    final_vel = np.array([-0.1, 0.1, 0.0, 0.0, -0.1, 0.0, 0.0, 0.0, 0.0])
+    init_accel = np.array([0.05, -0.05, 0.0, 0.0, -0.02, 0.01, 0.0, 0.0, 0.0])
+    final_accel = np.array([-0.05, 0.05, 0.0, 0.0, 0.02, -0.01, 0.0, 0.0, 0.0])
+
+    options = CubicTrajectoryOptimizationOptions(
+        num_waypoints=len(q_path),
+        init_vel=init_vel,
+        final_vel=final_vel,
+        init_accel=init_accel,
+        final_accel=final_accel,
+        **limits,
+    )
+    traj = CubicTrajectoryOptimization(model, collision_model, options).plan(q_path)
+    assert traj is not None
+
+    q, qd, qdd, _ = traj.evaluate(0.0)
+    assert q == pytest.approx(q_path[0])
+    assert qd == pytest.approx(init_vel)
+    assert qdd == pytest.approx(init_accel, abs=1e-4)
+
+    q, qd, qdd, _ = traj.evaluate(traj.segment_times[-1][-1])
+    assert q == pytest.approx(q_path[-1])
+    assert qd == pytest.approx(final_vel)
+    assert qdd == pytest.approx(final_accel, abs=1e-4)
+
+    t_mid = traj.segment_times[2][0]
+    _, _, qdd_prev, _ = traj.evaluate(t_mid - 1e-6)
+    _, _, qdd_next, _ = traj.evaluate(t_mid + 1e-6)
+    assert qdd_next == pytest.approx(qdd_prev, abs=1e-4)
+
+    options_no_cont = CubicTrajectoryOptimizationOptions(
+        num_waypoints=len(q_path),
+        init_accel=0.0,
+        final_accel=0.0,
+        enforce_accel_continuity=False,
+        **limits,
+    )
+    traj_no_cont = CubicTrajectoryOptimization(
+        model, collision_model, options_no_cont
+    ).plan(q_path)
+    assert traj_no_cont is not None
+    assert traj_no_cont.evaluate(0.0)[2] == pytest.approx(np.zeros(9), abs=1e-4)
+    assert traj_no_cont.evaluate(traj_no_cont.segment_times[-1][-1])[
+        2
+    ] == pytest.approx(np.zeros(9), abs=1e-4)
 
 
 def test_traj_opt_collision_avoidance():

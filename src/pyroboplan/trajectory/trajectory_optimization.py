@@ -45,6 +45,11 @@ class CubicTrajectoryOptimizationOptions:
         collision_avoidance_cost_weight=0.0,
         max_collision_refinements=10,
         collision_check_resolution=0.005,
+        init_vel=None,
+        final_vel=None,
+        init_accel=None,
+        final_accel=None,
+        enforce_accel_continuity=True,
     ):
         """
         Initializes a set of options for cubic polynomial trajectory optimization.
@@ -98,6 +103,26 @@ class CubicTrajectoryOptimizationOptions:
                 This is the maximum number of such re-solves before giving up.
             collision_check_resolution : float
                 The maximum joint motion, in radians (or meters for prismatic joints), between dense collision checks.
+            init_vel : float, or array-like, optional
+                The initial velocity of the trajectory.
+                If scalar, applies to all degrees of freedom; otherwise allows for different values per degree of freedom.
+                If not specified, the initial velocity is zero.
+            final_vel : float, or array-like, optional
+                The final velocity of the trajectory.
+                If scalar, applies to all degrees of freedom; otherwise allows for different values per degree of freedom.
+                If not specified, the final velocity is zero.
+            init_accel : float, or array-like, optional
+                The initial acceleration of the trajectory.
+                If scalar, applies to all degrees of freedom; otherwise allows for different values per degree of freedom.
+                If not specified, the initial acceleration is unconstrained.
+            final_accel : float, or array-like, optional
+                The final acceleration of the trajectory.
+                If scalar, applies to all degrees of freedom; otherwise allows for different values per degree of freedom.
+                If not specified, the final acceleration is unconstrained.
+            enforce_accel_continuity : bool, optional
+                If true, constrains the acceleration to be continuous at intermediate waypoints.
+                When endpoint accelerations are specified with 4 or fewer waypoints, this is
+                automatically disabled with a warning. Defaults to true.
         """
         if num_waypoints < 2:
             raise ValueError(
@@ -126,6 +151,11 @@ class CubicTrajectoryOptimizationOptions:
         self.collision_avoidance_cost_weight = collision_avoidance_cost_weight
         self.max_collision_refinements = max_collision_refinements
         self.collision_check_resolution = collision_check_resolution
+        self.init_vel = init_vel
+        self.final_vel = final_vel
+        self.init_accel = init_accel
+        self.final_accel = final_accel
+        self.enforce_accel_continuity = enforce_accel_continuity
 
 
 class CubicTrajectoryOptimization:
@@ -567,6 +597,51 @@ class CubicTrajectoryOptimization:
         min_jerk = self._process_limits(self.options.min_jerk, num_dofs, "min_jerk")
         max_jerk = self._process_limits(self.options.max_jerk, num_dofs, "max_jerk")
 
+        # Preprocess the start and end boundary conditions.
+        init_vel = (
+            np.zeros(num_dofs)
+            if self.options.init_vel is None
+            else self._process_limits(self.options.init_vel, num_dofs, "init_vel")
+        )
+        final_vel = (
+            np.zeros(num_dofs)
+            if self.options.final_vel is None
+            else self._process_limits(self.options.final_vel, num_dofs, "final_vel")
+        )
+        init_accel = (
+            None
+            if self.options.init_accel is None
+            else self._process_limits(self.options.init_accel, num_dofs, "init_accel")
+        )
+        final_accel = (
+            None
+            if self.options.final_accel is None
+            else self._process_limits(self.options.final_accel, num_dofs, "final_accel")
+        )
+        enforce_accel_continuity = bool(self.options.enforce_accel_continuity)
+        if (
+            enforce_accel_continuity
+            and (init_accel is not None or final_accel is not None)
+            and num_waypoints <= 4
+        ):
+            warnings.warn(
+                "Disabling acceleration continuity because endpoint acceleration "
+                "constraints require more than 4 waypoints. Increase num_waypoints "
+                "to at least 5 to enforce both."
+            )
+            enforce_accel_continuity = False
+
+        # Relax continuity adjacent to prescribed endpoint accelerations on fixed paths.
+        continuity_indices = []
+        if enforce_accel_continuity:
+            for j in range(num_waypoints - 2):
+                if fully_specified_path and (
+                    (j == 0 and init_accel is not None)
+                    or (j == num_waypoints - 3 and final_accel is not None)
+                ):
+                    continue
+                continuity_indices.append(j)
+
         # Initialize the basic program and its variables.
         prog = MathematicalProgram()
         x = prog.NewContinuousVariables(num_waypoints, num_dofs)
@@ -582,9 +657,9 @@ class CubicTrajectoryOptimization:
         else:
             prog.AddBoundingBoxConstraint(q_path[0], q_path[0], x[0, :])
             prog.AddBoundingBoxConstraint(q_path[-1], q_path[-1], x[-1, :])
-        # Initial and final velocities should always be zero.
-        prog.AddBoundingBoxConstraint(0.0, 0.0, x_d[0, :])
-        prog.AddBoundingBoxConstraint(0.0, 0.0, x_d[num_waypoints - 1, :])
+        # Fix the initial and final velocities.
+        prog.AddBoundingBoxConstraint(init_vel, init_vel, x_d[0, :])
+        prog.AddBoundingBoxConstraint(final_vel, final_vel, x_d[num_waypoints - 1, :])
 
         for n in range(num_dofs):
             # Collocation point constraints.
@@ -629,9 +704,20 @@ class CubicTrajectoryOptimization:
                     prog.AddConstraint(jerk >= min_jerk[n])
                     prog.AddConstraint(jerk <= max_jerk[n])
 
+            # Initial and final acceleration conditions.
+            if init_accel is not None:
+                prog.AddConstraint(
+                    self._eval_acceleration(x_d, xc_d, h, 0, n, 0.0) == init_accel[n]
+                )
+            if final_accel is not None:
+                prog.AddConstraint(
+                    self._eval_acceleration(x_d, xc_d, h, num_waypoints - 2, n, 1.0)
+                    == final_accel[n]
+                )
+
             # Enforce acceleration continuity between segments.
             # That is, the final acceleration of the kth waypoint must equal the initial acceleration of the (k+1)th waypoint.
-            for k in range(num_waypoints - 2):
+            for k in continuity_indices:
                 prog.AddConstraint(
                     self._eval_acceleration(x_d, xc_d, h, k, n, 1.0)
                     == self._eval_acceleration(x_d, xc_d, h, k + 1, n, 0.0)
