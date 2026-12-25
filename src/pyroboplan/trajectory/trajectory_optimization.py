@@ -121,35 +121,8 @@ class CubicTrajectoryOptimizationOptions:
                 If not specified, the final acceleration is unconstrained.
             enforce_accel_continuity : bool, optional
                 If true, constrains the acceleration to be continuous at intermediate waypoints.
-                Defaults to true.
-
-                The cubic Hermite segments share only the segment durations, so for each degree
-                of freedom a path with N fixed waypoint positions has N velocity nodes. The two
-                endpoint velocities are fixed by `init_vel` and `final_vel`, leaving N - 2 free
-                interior velocities and N - 1 shared segment durations. Acceleration continuity
-                adds N - 2 equalities per degree of freedom, and each prescribed endpoint
-                acceleration adds one more. This matters for the following cases:
-
-                * A path with only start and goal positions (a 2-waypoint path) has free
-                  interior waypoint positions, so all intermediate waypoints remain C2
-                  continuous by default. If the equality constraints still exceed the free
-                  variables (for example, fewer than 4 waypoints with both endpoint
-                  accelerations prescribed on a multi-DOF robot), a `ValueError` is raised
-                  before solving.
-                * A fully specified path (all N waypoint positions given) with prescribed
-                  endpoint accelerations is generally over-constrained if every continuity
-                  constraint is kept. To keep it feasible with the smallest possible relaxation,
-                  the continuity constraint at the first interior waypoint (j = 0) is omitted
-                  only when `init_accel` is set, and the continuity constraint at the last
-                  interior waypoint (j = N - 3) is omitted only when `final_accel` is set. All
-                  other interior waypoints (1 <= j <= N - 4) stay C2 continuous. With both
-                  endpoint accelerations prescribed, a fully specified path needs at least 4
-                  waypoints; a 3-waypoint path has only one interior velocity node per degree
-                  of freedom (D + 2 free variables) against 2 * D endpoint acceleration
-                  equations, so it is over-constrained for D > 2 and raises `ValueError`.
-
-                If false, all intermediate acceleration continuity constraints are omitted and
-                only the prescribed endpoint acceleration conditions are enforced.
+                When endpoint accelerations are specified with 4 or fewer waypoints, this is
+                automatically disabled with a warning. Defaults to true.
         """
         if num_waypoints < 2:
             raise ValueError(
@@ -645,45 +618,29 @@ class CubicTrajectoryOptimization:
             if self.options.final_accel is None
             else self._process_limits(self.options.final_accel, num_dofs, "final_accel")
         )
-        enforce_accel_continuity = self.options.enforce_accel_continuity
-        if enforce_accel_continuity is None:
-            enforce_accel_continuity = True
+        enforce_accel_continuity = bool(self.options.enforce_accel_continuity)
+        if (
+            enforce_accel_continuity
+            and (init_accel is not None or final_accel is not None)
+            and num_waypoints <= 4
+        ):
+            warnings.warn(
+                "Disabling acceleration continuity because endpoint acceleration "
+                "constraints require more than 4 waypoints. Increase num_waypoints "
+                "to at least 5 to enforce both."
+            )
+            enforce_accel_continuity = False
 
-        # Determine which inter-segment acceleration continuity constraints to enforce.
-        # The constraint with index j links the end of segment j to the start of segment j + 1,
-        # which is the intermediate waypoint j + 1.
+        # Relax continuity adjacent to prescribed endpoint accelerations on fixed paths.
         continuity_indices = []
         if enforce_accel_continuity:
             for j in range(num_waypoints - 2):
-                # For a fully specified path, the fixed waypoint positions leave only one
-                # interior velocity node per segment boundary. Relax only the continuity
-                # constraints adjacent to prescribed endpoint accelerations.
-                if fully_specified_path:
-                    if j == 0 and init_accel is not None:
-                        continue
-                    if j == num_waypoints - 3 and final_accel is not None:
-                        continue
+                if fully_specified_path and (
+                    (j == 0 and init_accel is not None)
+                    or (j == num_waypoints - 3 and final_accel is not None)
+                ):
+                    continue
                 continuity_indices.append(j)
-
-        # Validate that the equality constraints are not structurally over-constrained.
-        num_free_variables = (num_waypoints - 2) * (
-            1 if fully_specified_path else 2
-        ) * num_dofs + (num_waypoints - 1)
-        num_accel_boundary_constraints = int(init_accel is not None) + int(
-            final_accel is not None
-        )
-        num_equality_constraints = (
-            len(continuity_indices) + num_accel_boundary_constraints
-        ) * num_dofs
-        if num_equality_constraints > num_free_variables:
-            raise ValueError(
-                "Over-constrained acceleration boundary conditions: "
-                f"{num_equality_constraints} equality constraints for "
-                f"{num_free_variables} free variables (num_waypoints={num_waypoints}, "
-                f"num_dofs={num_dofs}, fully_specified_path={fully_specified_path}). "
-                "Use at least 4 waypoints or explicitly relax the boundary conditions by "
-                "prescribing fewer endpoint acceleration conditions."
-            )
 
         # Initialize the basic program and its variables.
         prog = MathematicalProgram()
@@ -747,16 +704,7 @@ class CubicTrajectoryOptimization:
                     prog.AddConstraint(jerk >= min_jerk[n])
                     prog.AddConstraint(jerk <= max_jerk[n])
 
-            # Enforce acceleration continuity between segments.
-            # That is, the final acceleration of the kth waypoint must equal the initial acceleration of the (k+1)th waypoint.
-            for k in continuity_indices:
-                prog.AddConstraint(
-                    self._eval_acceleration(x_d, xc_d, h, k, n, 1.0)
-                    == self._eval_acceleration(x_d, xc_d, h, k + 1, n, 0.0)
-                )
-
-        # Enforce any prescribed initial and final accelerations.
-        for n in range(num_dofs):
+            # Initial and final acceleration conditions.
             if init_accel is not None:
                 prog.AddConstraint(
                     self._eval_acceleration(x_d, xc_d, h, 0, n, 0.0) == init_accel[n]
@@ -765,6 +713,14 @@ class CubicTrajectoryOptimization:
                 prog.AddConstraint(
                     self._eval_acceleration(x_d, xc_d, h, num_waypoints - 2, n, 1.0)
                     == final_accel[n]
+                )
+
+            # Enforce acceleration continuity between segments.
+            # That is, the final acceleration of the kth waypoint must equal the initial acceleration of the (k+1)th waypoint.
+            for k in continuity_indices:
+                prog.AddConstraint(
+                    self._eval_acceleration(x_d, xc_d, h, k, n, 1.0)
+                    == self._eval_acceleration(x_d, xc_d, h, k + 1, n, 0.0)
                 )
 
         # Cost and bounds on trajectory times.
